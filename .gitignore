@@ -1,0 +1,109 @@
+# ==============================================================================
+# HAMSA-SUITE — Comprehensive Repository Ignore Policy
+# ==============================================================================
+# Never commit production or disposable databases, raw market archives,
+# Parquet/XBRL datasets, secrets, credentials, or machine-local build artifacts.
+# ==============================================================================
+
+# 1. Analytical & Application Databases (DuckDB & SQLite)
+*.duckdb
+*.duckdb.wal
+*.duckdb.tmp
+*.duckdb.prev
+*.duckdb.bak
+*.duckdb.pre_pilot_backup
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.sqlite3-journal
+*.sqlite3.bak
+*.sqlite3.pre_pilot_backup
+*.db
+*.db-shm
+*.db-wal
+
+# 2. Raw & Processed Market Data Archives (NSE / BSE / TejHQ / XBRL)
+data/*
+!data/.gitkeep
+*.parquet
+*.xbrl
+*.orc
+*.feather
+*.arrow
+raw_archive/
+archive/
+backups/
+
+# 3. Credentials, Secrets, Licensing Keys & Environment Files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.jks
+*secret*
+*credential*
+license.json
+*.license
+
+# 4. Node.js, pnpm & TypeScript Build Artifacts
+node_modules/
+.pnpm-store/
+.pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+dist/
+build/
+out/
+coverage/
+*.tsbuildinfo
+
+# 5. Electron & Desktop Packaging Artifacts
+release/
+dist-electron/
+dist-desktop/
+out-electron/
+frontend-dist/
+*.exe
+*.msi
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.blockmap
+*.asar
+
+# 6. Testing, Temporary & OS/IDE Files
+tmp/
+temp/
+.tmp/
+.temp/
+.vitest/
+.cache/
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 7. Legacy Python Artifacts (Guardrail against accidental Python artefacts)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/

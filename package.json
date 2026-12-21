@@ -1,0 +1,46 @@
+{
+  "name": "hamsa-suite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "HAMSA-Suite: TypeScript-native Institutional Indian Equity Research & Supply-Demand Forensics Terminal (NSE + BSE Cash Mainboard)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Astrovanshi/Hamsa-Suite.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "packageManager": "pnpm@11.28.5",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p apps/frontend/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "build:frontend": "tsc -p apps/frontend/tsconfig.json --noEmit && vite build apps/frontend",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "build": "tsc -p tsconfig.json --noEmit && tsc -p apps/frontend/tsconfig.json --noEmit && vite build apps/frontend && node scripts/build-desktop.mjs",
+    "desktop:verify-poc": "electron ./apps/desktop/dist/main.cjs --verify-poc",
+    "package:win": "tsc -p tsconfig.json --noEmit && tsc -p apps/frontend/tsconfig.json --noEmit && vite build apps/frontend && node scripts/build-desktop.mjs && node scripts/package-win.mjs"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "^1.2.2-alpha.18",
+    "@fastify/cors": "^11.0.0",
+    "csv-parse": "^5.6.0",
+    "decimal.js": "^10.4.3",
+    "fast-xml-parser": "^5.0.8",
+    "fastify": "^5.2.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.3",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.2",
+    "fast-check": "^3.23.1",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  }
+}

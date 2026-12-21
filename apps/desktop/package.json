@@ -1,0 +1,53 @@
+{
+  "name": "@hamsa/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HAMSA-Suite Native Electron Desktop Application",
+  "author": "HAMSA Engineering",
+  "main": "./dist/main.cjs",
+  "scripts": {
+    "start": "electron ./dist/main.cjs",
+    "verify:poc": "electron ./dist/main.cjs --verify-poc",
+    "package:win": "electron-builder --win dir"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "^1.2.2-alpha.18",
+    "@hamsa/analytics": "workspace:*",
+    "@hamsa/backend": "workspace:*",
+    "@hamsa/database": "workspace:*",
+    "@hamsa/domain": "workspace:*",
+    "@hamsa/ingestion": "workspace:*",
+    "@hamsa/security": "workspace:*",
+    "@hamsa/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "in.hamsaradar.suite",
+    "productName": "Hamsa-Suite",
+    "asar": true,
+    "asarUnpack": [
+      "**/node_modules/@duckdb/**/*"
+    ],
+    "directories": {
+      "output": "../../release"
+    },
+    "files": [
+      "dist/**/*",
+      "frontend-dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../../sql",
+        "to": "sql",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "target": ["dir"]
+    }
+  }
+}

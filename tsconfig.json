@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@hamsa/shared": ["./packages/shared/src/index.ts"],
+      "@hamsa/database": ["./packages/database/src/index.ts"],
+      "@hamsa/domain": ["./packages/domain/src/index.ts"],
+      "@hamsa/analytics": ["./packages/analytics/src/index.ts"],
+      "@hamsa/ingestion": ["./packages/ingestion/src/index.ts"],
+      "@hamsa/security": ["./packages/security/src/index.ts"],
+      "@hamsa/backend": ["./apps/backend/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "apps/backend/src/**/*.ts",
+    "apps/desktop/src/**/*.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "release",
+    "apps/frontend"
+  ]
+}
