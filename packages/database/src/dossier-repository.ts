@@ -6,7 +6,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   FILTERS,
   ReviewStatus,
@@ -14,14 +13,9 @@ import {
   isTimezoneAwareIsoString,
   type EvidenceReference,
 } from '@hamsa/domain';
+import { resolveDefaultSqlPath } from './duckdb-repo-types.js';
 import type { DuckDBRepository } from './duckdb-repository.js';
 import { HamsaSqliteClient } from './sqlite-client.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SQLITE_SCHEMA_PATH = path.resolve(
-  __dirname,
-  '../../../sql/schemas/sqlite_schema.sql',
-);
 
 function assertIsoDate(value: string, label = 'date'): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -64,6 +58,13 @@ export class DossierReviewRepository {
     'absorption_capacity',
   ]);
 
+  public static openReadOnly(
+    databasePath: string,
+    options: Omit<DossierReviewRepositoryOptions, 'readOnly'> = {},
+  ): DossierReviewRepository {
+    return new DossierReviewRepository(databasePath, { ...options, readOnly: true });
+  }
+
   public readonly path: string;
   public readonly schemaPath: string;
   public readonly readOnly: boolean;
@@ -74,7 +75,7 @@ export class DossierReviewRepository {
     this.path = databasePath;
     this.schemaPath = options.schemaPath
       ? path.resolve(options.schemaPath)
-      : DEFAULT_SQLITE_SCHEMA_PATH;
+      : resolveDefaultSqlPath(path.join('schemas', 'sqlite_schema.sql'));
     this.readOnly = options.readOnly ?? false;
     this.analyticsRepository = options.analyticsRepository ?? null;
     this.client = new HamsaSqliteClient({
@@ -481,19 +482,21 @@ export class DossierReviewRepository {
 
     let parent: Record<string, unknown> | null = null;
     for (const row of currentRows) {
+      const otherStart = String(row['valid_from']);
+      const otherEnd = row['valid_to'] !== null ? String(row['valid_to']) : null;
+      if (start === otherStart && end === otherEnd) {
+        if (String(row['review_status']) === 'approved' || parent === null) {
+          parent = row;
+        }
+        continue;
+      }
       if (String(row['review_status']) !== 'approved') {
         continue;
       }
-      const otherStart = String(row['valid_from']);
-      const otherEnd = row['valid_to'] !== null ? String(row['valid_to']) : null;
       if (start <= (otherEnd ?? '9999-12-31') && otherStart <= (end ?? '9999-12-31')) {
-        if (start === otherStart && end === otherEnd) {
-          parent = row;
-        } else {
-          throw new Error(
-            'approved issuer business-class intervals overlap; resolve with an evidence-backed interval review',
-          );
-        }
+        throw new Error(
+          'approved issuer business-class intervals overlap; resolve with an evidence-backed interval review',
+        );
       }
     }
 
@@ -527,6 +530,16 @@ export class DossierReviewRepository {
     return revisionId;
   }
 
+  /**
+   * Determine point-in-time issuer business classification:
+   * 1. Fetch ALL reviews for `entity_id` covering `sessionDate` across all statuses (`approved` and `rejected`).
+   * 2. Filter by `recorded_at <= cutoff` (so future supersessions do not leak into historical screens).
+   * 3. Determine supersession relationships across ALL statuses (so a `rejected` review properly
+   *    supersedes an earlier `approved` review).
+   * 4. Filter unsuperseded leaves to `review_status === 'approved'` and `reviewed_at <= cutoff`.
+   * 5. Verify source document availability at `cutoff`.
+   * Reference: `src/hamsa/dossiers/repository.py:270-288`
+   */
   public async businessClassAsOf(params: {
     entityId: string;
     sessionDate: string;
@@ -544,31 +557,40 @@ export class DossierReviewRepository {
     const cutoffDt = assertTimezoneAwareTimestamp(params.cutoff, 'cutoff');
     const cutoffMs = cutoffDt.getTime();
 
-    const rows = this.client.queryAll<Record<string, unknown>>(
+    const allRows = this.client.queryAll<Record<string, unknown>>(
       `SELECT r.* FROM issuer_business_classification_review_revision r
-       WHERE r.entity_id = ? AND r.review_status = 'approved'
-         AND r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to >= ?)`,
+       WHERE r.entity_id = ?`,
       params.entityId,
-      params.sessionDate,
-      params.sessionDate,
     );
 
-    const visibleAtCutoff = rows.filter(
-      (r) =>
-        toEpochMs(r['reviewed_at']) <= cutoffMs && toEpochMs(r['recorded_at']) <= cutoffMs,
-    );
+    const recordedByCutoff = allRows.filter((r) => toEpochMs(r['recorded_at']) <= cutoffMs);
     const supersededIds = new Set<string>();
-    for (const r of visibleAtCutoff) {
+    for (const r of recordedByCutoff) {
       if (r['supersedes_review_revision_id']) {
         supersededIds.add(String(r['supersedes_review_revision_id']));
       }
     }
-    const leaves = visibleAtCutoff.filter(
-      (r) => !supersededIds.has(String(r['review_revision_id'])),
-    );
+
+    const approvedLeaves = recordedByCutoff.filter((r) => {
+      if (supersededIds.has(String(r['review_revision_id']))) {
+        return false;
+      }
+      if (String(r['review_status']) !== 'approved') {
+        return false;
+      }
+      if (toEpochMs(r['reviewed_at']) > cutoffMs) {
+        return false;
+      }
+      const validFrom = String(r['valid_from']);
+      const validTo = r['valid_to'] !== null ? String(r['valid_to']) : null;
+      return (
+        validFrom <= params.sessionDate &&
+        (validTo === null || validTo >= params.sessionDate)
+      );
+    });
 
     const eligible: string[] = [];
-    for (const row of leaves) {
+    for (const row of approvedLeaves) {
       const avail = await this.analyticsRepository.sourceAvailable(
         String(row['evidence_source_document_id']),
         {
@@ -747,29 +769,34 @@ export class DossierReviewRepository {
     const cutoffDt = assertTimezoneAwareTimestamp(params.cutoff, 'cutoff');
     const cutoffMs = cutoffDt.getTime();
 
-    const rows = this.client.queryAll<Record<string, unknown>>(
+    const allRows = this.client.queryAll<Record<string, unknown>>(
       `SELECT r.* FROM engine_evidence_review_revision r
-       WHERE r.entity_id = ? AND r.valid_from <= ?
-         AND (r.valid_to IS NULL OR r.valid_to >= ?)
+       WHERE r.entity_id = ?
        ORDER BY r.evidence_key, r.recorded_at, r.review_revision_id`,
       params.entityId,
-      params.sessionDate,
-      params.sessionDate,
     );
 
-    const visibleAtCutoff = rows.filter(
-      (r) =>
-        toEpochMs(r['reviewed_at']) <= cutoffMs && toEpochMs(r['recorded_at']) <= cutoffMs,
-    );
+    const recordedByCutoff = allRows.filter((r) => toEpochMs(r['recorded_at']) <= cutoffMs);
     const supersededIds = new Set<string>();
-    for (const r of visibleAtCutoff) {
+    for (const r of recordedByCutoff) {
       if (r['supersedes_review_revision_id']) {
         supersededIds.add(String(r['supersedes_review_revision_id']));
       }
     }
-    const leaves = visibleAtCutoff.filter(
-      (r) => !supersededIds.has(String(r['review_revision_id'])),
-    );
+    const leaves = recordedByCutoff.filter((r) => {
+      if (supersededIds.has(String(r['review_revision_id']))) {
+        return false;
+      }
+      if (toEpochMs(r['reviewed_at']) > cutoffMs) {
+        return false;
+      }
+      const validFrom = String(r['valid_from']);
+      const validTo = r['valid_to'] !== null ? String(r['valid_to']) : null;
+      return (
+        validFrom <= params.sessionDate &&
+        (validTo === null || validTo >= params.sessionDate)
+      );
+    });
 
     const byKey = new Map<string, Array<Record<string, unknown>>>();
     for (const row of leaves) {

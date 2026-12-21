@@ -3,10 +3,10 @@
  * Direct TypeScript equivalent of `src/hamsa/storage/duckdb_repository.py`.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { FinancialObservationRevision, HamsaDecimal } from '@hamsa/domain';
 import { RepositoryIntegrityError } from '@hamsa/shared';
 import { HamsaDuckDBClient, type SqlParamValue } from './duckdb-client.js';
@@ -30,6 +30,7 @@ import {
   SCHEMA_VERSION,
   VERSION_TO_MIGRATION,
   computeEodReconciliationStreamId,
+  resolveDefaultSqlPath,
   type DuckDBQueryExecutor,
 } from './duckdb-repo-types.js';
 import {
@@ -52,19 +53,23 @@ import {
   replaceTaxonomyDefinitionsAndMappingsImpl,
 } from './duckdb-repo-writes-reviews.js';
 import {
+  registerLocalCrosscheckFile,
   registerLocalExchangeSource,
+  type RegisterLocalCrosscheckFileOptions,
   type RegisterLocalExchangeSourceOptions,
   type RegisteredSource,
 } from './source-registry.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_SCHEMA_PATH = path.resolve(__dirname, '../../../sql/schemas/duckdb_schema.sql');
 
 export interface DuckDBRepositoryOptions {
   readonly schemaPath?: string;
   readonly readOnly?: boolean;
   readonly maxMemory?: string;
   readonly threads?: number;
+}
+
+interface ActiveTxContext {
+  depth: number;
+  rollbackOnly: boolean;
 }
 
 export class DuckDBRepository implements DuckDBQueryExecutor {
@@ -104,17 +109,28 @@ export class DuckDBRepository implements DuckDBQueryExecutor {
     return repo;
   }
 
+  public static async openReadOnly(
+    databasePath: string,
+    options: Omit<DuckDBRepositoryOptions, 'readOnly'> = {},
+  ): Promise<DuckDBRepository> {
+    return DuckDBRepository.create(databasePath, { ...options, readOnly: true });
+  }
+
   public readonly databasePath: string;
   public readonly schemaPath: string;
   public readonly readOnly: boolean;
   private readonly client: HamsaDuckDBClient;
   private initialized = false;
-  private transactionDepth = 0;
-  private rollbackOnly = false;
+  private uowTxActive = false;
+  private uowRollbackOnly = false;
+  private txMutexChain: Promise<void> = Promise.resolve();
+  private readonly txContext = new AsyncLocalStorage<ActiveTxContext>();
 
   constructor(databasePath = ':memory:', options: DuckDBRepositoryOptions = {}) {
     this.databasePath = databasePath;
-    this.schemaPath = options.schemaPath ? path.resolve(options.schemaPath) : DEFAULT_SCHEMA_PATH;
+    this.schemaPath = options.schemaPath
+      ? path.resolve(options.schemaPath)
+      : resolveDefaultSqlPath(path.join('schemas', 'duckdb_schema.sql'));
     this.readOnly = options.readOnly ?? false;
     this.client = new HamsaDuckDBClient({
       dbPath: this.databasePath,
@@ -131,6 +147,52 @@ export class DuckDBRepository implements DuckDBQueryExecutor {
       return siblingMigs;
     }
     return path.resolve(schemaDir, '../migrations');
+  }
+
+  public inTransaction(): boolean {
+    return this.uowTxActive || this.txContext.getStore() !== undefined;
+  }
+
+  public async beginUowTransaction(): Promise<void> {
+    await this.initialize();
+    if (this.inTransaction()) {
+      throw new RepositoryIntegrityError('DuckDBRepository already has an active transaction.');
+    }
+    await this.client.exec('BEGIN TRANSACTION');
+    this.uowTxActive = true;
+    this.uowRollbackOnly = false;
+  }
+
+  public async commitUowTransaction(): Promise<void> {
+    if (!this.uowTxActive) {
+      throw new RepositoryIntegrityError('No active UoW DuckDB transaction to commit.');
+    }
+    try {
+      if (this.uowRollbackOnly) {
+        await this.client.exec('ROLLBACK');
+        throw new RepositoryIntegrityError(
+          'UoW DuckDB transaction is rollback-only after a nested write failure.',
+        );
+      }
+      await this.client.exec('COMMIT');
+    } finally {
+      this.uowTxActive = false;
+      this.uowRollbackOnly = false;
+    }
+  }
+
+  public async rollbackUowTransaction(): Promise<void> {
+    if (!this.uowTxActive) {
+      return;
+    }
+    try {
+      await this.client.exec('ROLLBACK');
+    } catch {
+      // Ignore if already rolled back
+    } finally {
+      this.uowTxActive = false;
+      this.uowRollbackOnly = false;
+    }
   }
 
   public async initialize(): Promise<void> {
@@ -293,39 +355,71 @@ export class DuckDBRepository implements DuckDBQueryExecutor {
     }
   }
 
+  /**
+   * Execute `fn` inside a serialized DuckDB transaction:
+   * - If `uowTxActive` is true (`CrossDatabaseUnitOfWork` owns the outer transaction),
+   *   participates in the UoW transaction and marks `uowRollbackOnly = true` on error.
+   * - If called nested inside an already-running `rawTransaction` in the same `AsyncLocalStorage`
+   *   context, increments `store.depth` and participates in the outer transaction.
+   * - If called concurrently from separate async contexts (`Promise.all`), serializes via
+   *   `txMutexChain` so concurrent transactions never interleave on the shared connection.
+   */
   private async rawTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    const outermost = this.transactionDepth === 0;
-    if (outermost) {
-      await this.client.exec('BEGIN TRANSACTION');
-      this.rollbackOnly = false;
+    if (this.uowTxActive) {
+      try {
+        return await fn();
+      } catch (err) {
+        this.uowRollbackOnly = true;
+        throw err;
+      }
     }
-    this.transactionDepth += 1;
+
+    const existingStore = this.txContext.getStore();
+    if (existingStore) {
+      existingStore.depth += 1;
+      try {
+        const res = await fn();
+        existingStore.depth -= 1;
+        return res;
+      } catch (err) {
+        existingStore.depth -= 1;
+        existingStore.rollbackOnly = true;
+        throw err;
+      }
+    }
+
+    let releaseLock!: () => void;
+    const prevChain = this.txMutexChain;
+    this.txMutexChain = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+
+    await prevChain;
+    const newStore: ActiveTxContext = { depth: 1, rollbackOnly: false };
     try {
-      const result = await fn();
-      this.transactionDepth -= 1;
-      if (outermost) {
-        if (this.rollbackOnly) {
-          await this.client.exec('ROLLBACK');
-          this.rollbackOnly = false;
-          throw new RepositoryIntegrityError(
-            'transaction is rollback-only after a nested write failure',
-          );
-        }
-        await this.client.exec('COMMIT');
-      }
-      return result;
-    } catch (err) {
-      this.transactionDepth -= 1;
-      this.rollbackOnly = true;
-      if (outermost) {
+      return await this.txContext.run(newStore, async () => {
+        await this.client.exec('BEGIN TRANSACTION');
         try {
-          await this.client.exec('ROLLBACK');
-        } catch {
-          // Ignore rollback failure
+          const result = await fn();
+          if (newStore.rollbackOnly) {
+            await this.client.exec('ROLLBACK');
+            throw new RepositoryIntegrityError(
+              'transaction is rollback-only after a nested write failure',
+            );
+          }
+          await this.client.exec('COMMIT');
+          return result;
+        } catch (err) {
+          try {
+            await this.client.exec('ROLLBACK');
+          } catch {
+            // Ignore rollback failure
+          }
+          throw err;
         }
-        this.rollbackOnly = false;
-      }
-      throw err;
+      });
+    } finally {
+      releaseLock();
     }
   }
 
@@ -378,6 +472,14 @@ export class DuckDBRepository implements DuckDBQueryExecutor {
   ): Promise<RegisteredSource> {
     await this.initialize();
     return registerLocalExchangeSource(this, sourcePath, options);
+  }
+
+  public async registerLocalCrosscheckFile(
+    sourcePath: string,
+    options: RegisterLocalCrosscheckFileOptions,
+  ): Promise<RegisteredSource> {
+    await this.initialize();
+    return registerLocalCrosscheckFile(this, sourcePath, options);
   }
 
   public async appendSecurityIdentityCandidate(params: {
@@ -853,6 +955,8 @@ export class DuckDBRepository implements DuckDBQueryExecutor {
   }
 
   public close(): void {
+    this.uowTxActive = false;
+    this.uowRollbackOnly = false;
     this.client.close();
   }
 }

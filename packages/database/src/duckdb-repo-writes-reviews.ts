@@ -816,7 +816,9 @@ export async function appendEodObservationReconciliationImpl(
         }
         const left = new HamsaDecimal(offVal);
         const right = new HamsaDecimal(secVal);
-        const scale = Math.max(left.decimalPlaces(), right.decimalPlaces());
+        const offScale = offVal.includes('.') ? (offVal.split('.')[1]?.length ?? 0) : 0;
+        const secScale = secVal.includes('.') ? (secVal.split('.')[1]?.length ?? 0) : 0;
+        const scale = Math.max(offScale, secScale, left.decimalPlaces(), right.decimalPlaces());
         const delta = right.minus(left);
         const item = {
           official: left.toFixed(scale),
@@ -1311,16 +1313,24 @@ export async function replaceShareholdingPatternRevisionsImpl(
   executor: DuckDBQueryExecutor,
   rows: ReadonlyArray<readonly SqlParamValue[]>,
 ): Promise<number> {
+  const seenKeys = new Set<string>();
   for (const r of rows) {
     if (Number(r[4] ?? 0) <= 0) {
       throw new RepositoryIntegrityError(
         `total_outstanding_shares must be > 0 for ${String(r[2])}`,
       );
     }
+    const isinKey = `${String(r[1] ?? '').trim().toUpperCase()}|${String(r[3] ?? '').trim()}`;
+    if (seenKeys.has(isinKey)) {
+      throw new RepositoryIntegrityError(
+        `Duplicate (isin, quarter_end) key in shareholding_pattern_revision batch: ${isinKey}`,
+      );
+    }
+    seenKeys.add(isinKey);
   }
-  await executor.exec('DROP INDEX IF EXISTS uq_shp_isin_quarter');
-  await executor.exec('DROP INDEX IF EXISTS idx_shp_symbol_quarter');
   await executor.transaction(async () => {
+    await executor.exec('DROP INDEX IF EXISTS uq_shp_isin_quarter');
+    await executor.exec('DROP INDEX IF EXISTS idx_shp_symbol_quarter');
     await executor.exec('DELETE FROM shareholding_pattern_revision');
     if (rows.length > 0) {
       await executor.executemany(
@@ -1333,12 +1343,12 @@ export async function replaceShareholdingPatternRevisionsImpl(
         rows,
       );
     }
+    await executor.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS uq_shp_isin_quarter ON shareholding_pattern_revision(isin, quarter_end)',
+    );
+    await executor.exec(
+      'CREATE INDEX IF NOT EXISTS idx_shp_symbol_quarter ON shareholding_pattern_revision(symbol, quarter_end)',
+    );
   });
-  await executor.exec(
-    'CREATE UNIQUE INDEX IF NOT EXISTS uq_shp_isin_quarter ON shareholding_pattern_revision(isin, quarter_end)',
-  );
-  await executor.exec(
-    'CREATE INDEX IF NOT EXISTS idx_shp_symbol_quarter ON shareholding_pattern_revision(symbol, quarter_end)',
-  );
   return rows.length;
 }

@@ -1,6 +1,8 @@
 /**
  * HAMSA-Suite — Local Source Archival & Source Document Registry
- * Direct TypeScript equivalent of `src/hamsa/ingestion/source_registry.py`.
+ * Direct TypeScript equivalent of `src/hamsa/ingestion/source_registry.py`:
+ * - `registerLocalExchangeSource` (`register_local_exchange_source`)
+ * - `registerLocalCrosscheckFile` (`register_local_crosscheck_file`)
  */
 
 import crypto from 'node:crypto';
@@ -24,6 +26,9 @@ export interface RegisteredSource {
 }
 
 function computeSha256Sync(filePath: string): string {
+  if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    throw new RepositoryIntegrityError(`source file does not exist: ${filePath}`);
+  }
   const hash = crypto.createHash('sha256');
   const fd = fs.openSync(filePath, 'r');
   try {
@@ -278,6 +283,96 @@ export async function registerLocalExchangeSource(
       checksumSha256: archived.sha256Hex,
       archivePath: archived.archivePath,
       revisionNumber,
+      duplicate,
+    };
+  });
+}
+
+export interface RegisterLocalCrosscheckFileOptions {
+  readonly archiveRoot: string;
+  readonly dataset: string;
+  readonly sourceIdentifier: string;
+  readonly retentionAuthorized: boolean;
+  readonly sourceOrigin?: string;
+}
+
+/**
+ * Archive a cross-check file (such as `EQUITY_L.csv`) without inventing publication metadata.
+ * Records immutable bytes and capture provenance in `raw_source_file`, and intentionally
+ * does NOT create a `source_document_revision` row.
+ * Reference: `src/hamsa/ingestion/source_registry.py:147-200`
+ */
+export async function registerLocalCrosscheckFile(
+  executor: DuckDBQueryExecutor,
+  sourcePath: string,
+  options: RegisterLocalCrosscheckFileOptions,
+): Promise<RegisteredSource> {
+  if (!options.dataset.trim() || !options.sourceIdentifier.trim()) {
+    throw new RepositoryIntegrityError(
+      'cross-check dataset and source identifier are required',
+    );
+  }
+  if (!options.retentionAuthorized) {
+    throw new RepositoryIntegrityError(
+      'local source retention requires explicit user authorization',
+    );
+  }
+
+  const archived = archiveAuthorizedFile(sourcePath, options.archiveRoot);
+  const nowIso = new Date().toISOString();
+  let sourceFileId = `raw-${archived.sha256Hex}`;
+  const metadata = {
+    acquisition_method: 'manual_local_file',
+    source_identifier: options.sourceIdentifier.trim(),
+    source_origin: options.sourceOrigin ?? 'unverified_user_supplied',
+    original_path_at_capture: String(sourcePath),
+  };
+
+  return executor.transaction(async () => {
+    const existing = await executor.fetchone(
+      'SELECT source_file_id, archive_path FROM raw_source_file WHERE checksum_sha256 = ?',
+      [archived.sha256Hex],
+    );
+    let duplicate = false;
+
+    if (!existing) {
+      await executor.exec(
+        `INSERT INTO raw_source_file
+         (source_file_id, provider, dataset, original_filename, checksum_sha256, archive_path, captured_at,
+          source_as_of_date, license_review_reference, license_status, metadata_json)
+         VALUES (?, 'user-supplied', ?, ?, ?, ?, ?, NULL, ?, 'pending', ?)`,
+        [
+          sourceFileId,
+          options.dataset.trim(),
+          path.basename(sourcePath),
+          archived.sha256Hex,
+          archived.archivePath,
+          nowIso,
+          'source-origin-and-terms-unverified',
+          canonicalJsonText(metadata),
+        ],
+      );
+      duplicate = false;
+    } else {
+      sourceFileId = String(existing[0]);
+      const existingArchivePath = String(existing[1]);
+      if (
+        !fs.existsSync(existingArchivePath) ||
+        !fs.readFileSync(existingArchivePath).equals(fs.readFileSync(archived.archivePath))
+      ) {
+        throw new RepositoryIntegrityError(
+          'existing raw archive bytes do not match registered source checksum',
+        );
+      }
+      duplicate = true;
+    }
+
+    return {
+      sourceFileId,
+      sourceDocumentId: '',
+      checksumSha256: archived.sha256Hex,
+      archivePath: archived.archivePath,
+      revisionNumber: 1,
       duplicate,
     };
   });

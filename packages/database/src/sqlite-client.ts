@@ -1,7 +1,8 @@
 /**
  * HAMSA-Suite — SQLite Human Review Ledger Client (`node:sqlite` Built-in)
  * Zero C++ addon compilation (`node-gyp` / Python-free) across Node 22/24 and Electron 35+.
- * Enforces fail-closed production database write-guard instrumentation.
+ * Enforces fail-closed production database write-guard instrumentation and supports
+ * nested SAVEPOINT transactions so `DossierReviewRepository` participates in `CrossDatabaseUnitOfWork`.
  */
 
 import fs from 'node:fs';
@@ -35,6 +36,8 @@ export interface SqliteClientOptions {
 export class HamsaSqliteClient {
   private db: NodeDatabaseSync | null = null;
   private closed = false;
+  private transactionDepth = 0;
+  private savepointSeq = 0;
   public readonly dbPath: string;
   public readonly readOnly: boolean;
 
@@ -69,6 +72,52 @@ export class HamsaSqliteClient {
       throw new DatabaseConnectionError(
         `Failed to connect to SQLite (${this.dbPath}, readOnly=${this.readOnly}): ${msg}`,
       );
+    }
+  }
+
+  public inTransaction(): boolean {
+    return this.transactionDepth > 0;
+  }
+
+  public beginTransaction(): void {
+    if (this.readOnly) {
+      throw new RepositoryIntegrityError(
+        'Cannot start transaction on a READ_ONLY SQLite connection.',
+      );
+    }
+    if (this.transactionDepth > 0) {
+      throw new RepositoryIntegrityError(
+        'An outer SQLite transaction is already active; use transaction() for nested savepoints.',
+      );
+    }
+    const conn = this.connect();
+    conn.exec('BEGIN IMMEDIATE');
+    this.transactionDepth = 1;
+  }
+
+  public commitTransaction(): void {
+    if (this.transactionDepth === 0) {
+      throw new RepositoryIntegrityError('No active SQLite transaction to commit.');
+    }
+    const conn = this.connect();
+    try {
+      conn.exec('COMMIT');
+    } finally {
+      this.transactionDepth = 0;
+    }
+  }
+
+  public rollbackTransaction(): void {
+    if (this.transactionDepth === 0) {
+      return;
+    }
+    const conn = this.connect();
+    try {
+      conn.exec('ROLLBACK');
+    } catch {
+      // Ignore if SQLite already rolled back
+    } finally {
+      this.transactionDepth = 0;
     }
   }
 
@@ -116,28 +165,62 @@ export class HamsaSqliteClient {
     return row ? ({ ...row } as T) : null;
   }
 
+  /**
+   * Execute synchronous work inside a transaction or nested SAVEPOINT:
+   * - When `transactionDepth === 0`, opens a top-level `BEGIN IMMEDIATE` .. `COMMIT` / `ROLLBACK`.
+   * - When `transactionDepth > 0` (e.g. inside `CrossDatabaseUnitOfWork`), opens a nested
+   *   `SAVEPOINT` so the outer UoW retains full rollback authority until `uow.commit()`.
+   */
   public transaction<T>(fn: () => T): T {
     if (this.readOnly) {
-      throw new RepositoryIntegrityError('Cannot start transaction on a READ_ONLY SQLite connection.');
+      throw new RepositoryIntegrityError(
+        'Cannot start transaction on a READ_ONLY SQLite connection.',
+      );
     }
     const conn = this.connect();
-    conn.exec('BEGIN');
-    try {
-      const result = fn();
-      conn.exec('COMMIT');
-      return result;
-    } catch (err) {
+    if (this.transactionDepth === 0) {
+      conn.exec('BEGIN IMMEDIATE');
+      this.transactionDepth = 1;
       try {
-        conn.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback failure
+        const result = fn();
+        conn.exec('COMMIT');
+        this.transactionDepth = 0;
+        return result;
+      } catch (err) {
+        this.transactionDepth = 0;
+        try {
+          conn.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure
+        }
+        throw err;
       }
-      throw err;
+    } else {
+      this.savepointSeq += 1;
+      const spName = `hamsa_sp_${this.savepointSeq}`;
+      conn.exec(`SAVEPOINT ${spName}`);
+      this.transactionDepth += 1;
+      try {
+        const result = fn();
+        this.transactionDepth -= 1;
+        conn.exec(`RELEASE SAVEPOINT ${spName}`);
+        return result;
+      } catch (err) {
+        this.transactionDepth -= 1;
+        try {
+          conn.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+          conn.exec(`RELEASE SAVEPOINT ${spName}`);
+        } catch {
+          // Ignore savepoint rollback failure
+        }
+        throw err;
+      }
     }
   }
 
   public close(): void {
     this.closed = true;
+    this.transactionDepth = 0;
     if (this.db) {
       try {
         this.db.close();

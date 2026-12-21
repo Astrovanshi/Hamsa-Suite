@@ -8,6 +8,8 @@ export const MARKET_TIMEZONE_OFFSET_MINUTES = 330; // UTC+05:30
 export const EOD_CUTOFF_HOUR_IST = 15;
 export const EOD_CUTOFF_MINUTE_IST = 30;
 export const EOD_CUTOFF_TIME_STR = '15:30:00';
+export const EOD_CUTOFF_DAY_MS_IST =
+  (EOD_CUTOFF_HOUR_IST * 60 + EOD_CUTOFF_MINUTE_IST) * 60 * 1000; // 55,800,000 ms
 
 export const AvailabilityMode = {
   PUBLIC_AS_OF: 'public_as_of',
@@ -32,8 +34,19 @@ export interface PublicAvailabilityInput {
  */
 export function isTimezoneAwareIsoString(value: string): boolean {
   const trimmed = value.trim();
-  // Match trailing Z or +HH:MM / -HH:MM / +HHMM / -HHMM / +HH / -HH after time portion
   return /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(trimmed);
+}
+
+function extractSubMillisecondNanos(instant: Date | string): number {
+  if (typeof instant !== 'string') {
+    return 0;
+  }
+  const m = instant.match(/\.(\d+)/);
+  if (!m || !m[1] || m[1].length <= 3) {
+    return 0;
+  }
+  const subMsDigits = m[1].slice(3, 9).padEnd(6, '0');
+  return Number.parseInt(subMsDigits, 10) || 0;
 }
 
 export function assertTimezoneAwareTimestamp(
@@ -70,21 +83,32 @@ export function toIstComponents(instant: Date | string): {
   minute: number;
   second: number;
   millisecond: number;
+  subMillisecondNanos: number;
+  dayMilliseconds: number;
   epochMs: number;
 } {
   const dt = assertTimezoneAwareTimestamp(instant, 'publication timestamp');
   const epochMs = dt.getTime();
+  const subMillisecondNanos = extractSubMillisecondNanos(instant);
   const istMillis = epochMs + MARKET_TIMEZONE_OFFSET_MINUTES * 60 * 1000;
   const istDate = new Date(istMillis);
   const year = istDate.getUTCFullYear();
   const month = String(istDate.getUTCMonth() + 1).padStart(2, '0');
   const day = String(istDate.getUTCDate()).padStart(2, '0');
+  const hour = istDate.getUTCHours();
+  const minute = istDate.getUTCMinutes();
+  const second = istDate.getUTCSeconds();
+  const millisecond = istDate.getUTCMilliseconds();
+  const dayMilliseconds = ((hour * 60 + minute) * 60 + second) * 1000 + millisecond;
+
   return {
     dateIso: `${year}-${month}-${day}`,
-    hour: istDate.getUTCHours(),
-    minute: istDate.getUTCMinutes(),
-    second: istDate.getUTCSeconds(),
-    millisecond: istDate.getUTCMilliseconds(),
+    hour,
+    minute,
+    second,
+    millisecond,
+    subMillisecondNanos,
+    dayMilliseconds,
     epochMs,
   };
 }
@@ -101,7 +125,7 @@ export function eodCutoffForSession(sessionDateIso: string): string {
 }
 
 /**
- * Check whether a timezone-aware timestamp is at exact `15:30:00.000` Asia/Kolkata time.
+ * Check whether a timezone-aware timestamp is at exact `15:30:00.000000` Asia/Kolkata time.
  */
 export function isExactEodCutoffIst(cutoff: string | Date): {
   valid: boolean;
@@ -109,10 +133,7 @@ export function isExactEodCutoffIst(cutoff: string | Date): {
 } {
   const ist = toIstComponents(cutoff);
   const valid =
-    ist.hour === EOD_CUTOFF_HOUR_IST &&
-    ist.minute === EOD_CUTOFF_MINUTE_IST &&
-    ist.second === 0 &&
-    ist.millisecond === 0;
+    ist.dayMilliseconds === EOD_CUTOFF_DAY_MS_IST && ist.subMillisecondNanos === 0;
   return { valid, dateIso: ist.dateIso };
 }
 
@@ -121,7 +142,7 @@ export function isExactEodCutoffIst(cutoff: string | Date): {
  * - Date-only precision (`publishedAtIso == null`): never assumed available before market close;
  *   becomes eligible on `calendar.nextTradingSession(publicationDate)`.
  * - Timestamp precision: requires timezone-aware timestamp; if `local.dateIso` is a trading session
- *   and time <= 15:30:00 IST, eligible on `local.dateIso`; otherwise `calendar.nextTradingSession(local.dateIso)`.
+ *   and time <= 15:30:00.000000 IST, eligible on `local.dateIso`; otherwise `calendar.nextTradingSession(local.dateIso)`.
  * Reference: `src/hamsa/domain/trading_calendar.py:34-47`
  */
 export function firstEligibleSession(
@@ -133,11 +154,8 @@ export function firstEligibleSession(
   }
   const ist = toIstComponents(availability.publishedAtIso);
   const atOrBeforeCutoff =
-    ist.hour < EOD_CUTOFF_HOUR_IST ||
-    (ist.hour === EOD_CUTOFF_HOUR_IST &&
-      ist.minute === EOD_CUTOFF_MINUTE_IST &&
-      ist.second === 0 &&
-      ist.millisecond === 0);
+    ist.dayMilliseconds < EOD_CUTOFF_DAY_MS_IST ||
+    (ist.dayMilliseconds === EOD_CUTOFF_DAY_MS_IST && ist.subMillisecondNanos === 0);
 
   if (calendar.isTradingSession(ist.dateIso) && atOrBeforeCutoff) {
     return ist.dateIso;

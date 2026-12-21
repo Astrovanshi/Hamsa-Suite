@@ -4,6 +4,9 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Decimal } from 'decimal.js';
 import { RepositoryIntegrityError } from '@hamsa/shared';
 import { assertTimezoneAwareTimestamp } from '@hamsa/domain';
@@ -59,6 +62,51 @@ export const RECONCILIATION_COMPARATORS: Readonly<Record<string, readonly string
     'turnover_raw',
   ],
 };
+
+/**
+ * Resolve canonical SQL schema paths across TypeScript ESM, CommonJS bundles (`esbuild`),
+ * Electron packaged `resources/sql`, and Windows paths containing spaces.
+ */
+export function resolveDefaultSqlPath(relativeFromSqlDir: string): string {
+  const resourcesPath = (process as unknown as { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === 'string' && resourcesPath.length > 0) {
+    const packagedCandidate = path.join(resourcesPath, 'sql', relativeFromSqlDir);
+    if (fs.existsSync(packagedCandidate)) {
+      return packagedCandidate;
+    }
+  }
+
+  const baseDirs: string[] = [];
+  if (typeof __dirname === 'string' && __dirname.length > 0) {
+    baseDirs.push(__dirname);
+  }
+  try {
+    const metaUrl = (import.meta as unknown as { url?: string } | undefined)?.url;
+    if (typeof metaUrl === 'string' && metaUrl.startsWith('file:')) {
+      baseDirs.push(path.dirname(fileURLToPath(metaUrl)));
+    }
+  } catch {
+    // Ignore when running inside a CommonJS bundle where import.meta.url is undefined
+  }
+  baseDirs.push(process.cwd());
+
+  for (const startDir of baseDirs) {
+    let curr = path.resolve(startDir);
+    for (let depth = 0; depth < 7; depth++) {
+      const candidate = path.join(curr, 'sql', relativeFromSqlDir);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+      const parent = path.dirname(curr);
+      if (parent === curr) {
+        break;
+      }
+      curr = parent;
+    }
+  }
+
+  return path.resolve(process.cwd(), 'sql', relativeFromSqlDir);
+}
 
 export function computeEodReconciliationStreamId(
   exchange: string,

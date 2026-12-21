@@ -128,6 +128,27 @@ export function bindDuckDBSqlParams(
       }
       continue;
     }
+    // Block comment /* ... */ (supports nested block comments per DuckDB SQL grammar)
+    if (ch === '/' && i + 1 < len && sql[i + 1] === '*') {
+      let depth = 1;
+      out += '/*';
+      i += 2;
+      while (i < len && depth > 0) {
+        if (sql[i] === '/' && i + 1 < len && sql[i + 1] === '*') {
+          depth += 1;
+          out += '/*';
+          i += 2;
+        } else if (sql[i] === '*' && i + 1 < len && sql[i + 1] === '/') {
+          depth -= 1;
+          out += '*/';
+          i += 2;
+        } else {
+          out += sql[i]!;
+          i++;
+        }
+      }
+      continue;
+    }
     // Positional placeholder ?
     if (ch === '?') {
       if (paramIdx >= params.length) {
@@ -187,6 +208,9 @@ export class HamsaDuckDBClient {
     }
     assertDatabaseAccessAllowed(this.dbPath, this.readOnly, 'duckdb');
     try {
+      if (this.dbPath !== ':memory:' && !this.readOnly) {
+        fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
+      }
       const config: Record<string, string> = this.readOnly
         ? { access_mode: 'READ_ONLY' }
         : { access_mode: 'READ_WRITE' };
