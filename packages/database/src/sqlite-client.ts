@@ -1,12 +1,14 @@
 /**
  * HAMSA-Suite — SQLite Human Review Ledger Client (`node:sqlite` Built-in)
  * Zero C++ addon compilation (`node-gyp` / Python-free) across Node 22/24 and Electron 35+.
+ * Enforces fail-closed production database write-guard instrumentation.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync as NodeDatabaseSync } from 'node:sqlite';
 import { DatabaseConnectionError, RepositoryIntegrityError } from '@hamsa/shared';
+import { assertDatabaseAccessAllowed } from './write-guard.js';
 
 interface NodeSqliteModule {
   DatabaseSync: typeof NodeDatabaseSync;
@@ -32,19 +34,28 @@ export interface SqliteClientOptions {
 
 export class HamsaSqliteClient {
   private db: NodeDatabaseSync | null = null;
+  private closed = false;
   public readonly dbPath: string;
   public readonly readOnly: boolean;
 
   constructor(options: SqliteClientOptions) {
     this.dbPath = options.dbPath;
     this.readOnly = options.readOnly ?? true;
+    assertDatabaseAccessAllowed(this.dbPath, this.readOnly, 'sqlite');
   }
 
   public connect(): NodeDatabaseSync {
+    if (this.closed) {
+      throw new DatabaseConnectionError('SQLite client has already been closed.');
+    }
     if (this.db) {
       return this.db;
     }
+    assertDatabaseAccessAllowed(this.dbPath, this.readOnly, 'sqlite');
     try {
+      if (this.dbPath !== ':memory:' && !this.readOnly) {
+        fs.mkdirSync(path.dirname(path.resolve(this.dbPath)), { recursive: true });
+      }
       const { DatabaseSync } = loadNativeSqlite();
       this.db = new DatabaseSync(this.dbPath, {
         readOnly: this.readOnly,
@@ -71,6 +82,20 @@ export class HamsaSqliteClient {
     conn.exec(sql);
   }
 
+  public run(
+    sql: string,
+    ...params: Array<string | number | bigint | null>
+  ): void {
+    if (this.readOnly) {
+      throw new RepositoryIntegrityError(
+        'Cannot execute mutating SQL on a READ_ONLY SQLite connection.',
+      );
+    }
+    const conn = this.connect();
+    const stmt = conn.prepare(sql);
+    stmt.run(...params);
+  }
+
   public queryAll<T extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
     ...params: Array<string | number | bigint | null>
@@ -81,7 +106,38 @@ export class HamsaSqliteClient {
     return rows.map((r) => ({ ...r }) as T);
   }
 
+  public queryGet<T extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    ...params: Array<string | number | bigint | null>
+  ): T | null {
+    const conn = this.connect();
+    const stmt = conn.prepare(sql);
+    const row = stmt.get(...params) as Record<string, unknown> | undefined;
+    return row ? ({ ...row } as T) : null;
+  }
+
+  public transaction<T>(fn: () => T): T {
+    if (this.readOnly) {
+      throw new RepositoryIntegrityError('Cannot start transaction on a READ_ONLY SQLite connection.');
+    }
+    const conn = this.connect();
+    conn.exec('BEGIN');
+    try {
+      const result = fn();
+      conn.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        conn.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
   public close(): void {
+    this.closed = true;
     if (this.db) {
       try {
         this.db.close();

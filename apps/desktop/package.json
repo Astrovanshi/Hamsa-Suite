@@ -11,7 +11,7 @@
     "package:win": "electron-builder --win dir"
   },
   "dependencies": {
-    "@duckdb/node-api": "^1.2.2-alpha.18",
+    "@duckdb/node-api": "2.0.1-r.2",
     "@hamsa/analytics": "workspace:*",
     "@hamsa/backend": "workspace:*",
     "@hamsa/database": "workspace:*",
